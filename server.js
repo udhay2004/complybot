@@ -29,6 +29,7 @@
 
 const express         = require('express');
 const path            = require('path');
+const crypto          = require('crypto');
 const fetch           = require('node-fetch');
 const { MongoClient } = require('mongodb');
 require('dotenv').config();
@@ -41,7 +42,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-admin-key');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
 });
@@ -59,6 +60,37 @@ const HUMAN_TIMEOUT_MS  = parseInt(process.env.HUMAN_TIMEOUT_MS || '7200000', 10
 
 [['INTERAKT_API_KEY', INTERAKT_API_KEY], ['ANTHROPIC_API_KEY', ANTHROPIC_API_KEY], ['MONGODB_URI', MONGODB_URI]]
   .forEach(([k, v]) => v ? console.log(`✅  ENV loaded:  ${k}`) : console.error(`❌  ENV MISSING: ${k}`));
+
+// ─────────────────────────────────────────────
+// ADMIN KEY — guards the lead list and admin endpoints.
+// Callers send it in the `x-admin-key` header (or `Authorization: Bearer <key>`).
+// If ADMIN_KEY is not set, the endpoints stay open (old behaviour) and a warning is logged.
+// ─────────────────────────────────────────────
+const ADMIN_KEY = (process.env.ADMIN_KEY || '').trim();
+if (ADMIN_KEY) console.log('✅  ENV loaded:  ADMIN_KEY (admin endpoints protected)');
+else console.warn('⚠️  ADMIN_KEY not set — /wa-leads and admin endpoints are OPEN to anyone. Set ADMIN_KEY to protect them.');
+
+function keysMatch(given, expected) {
+  // Hash both sides so lengths match, then compare in constant time.
+  const a = crypto.createHash('sha256').update(String(given)).digest();
+  const b = crypto.createHash('sha256').update(String(expected)).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function requireAdmin(req, res, next) {
+  if (!ADMIN_KEY) {
+    console.warn(`⚠️  ${req.method} ${req.path} served without a key check — ADMIN_KEY is not set`);
+    return next();
+  }
+  let given = String(req.get('x-admin-key') || '').trim();
+  if (!given) {
+    const m = /^Bearer\s+(.+)$/i.exec(req.get('authorization') || '');
+    if (m) given = m[1].trim();
+  }
+  if (given && keysMatch(given, ADMIN_KEY)) return next();
+  console.warn(`🔒  ${req.method} ${req.path} refused — missing or wrong admin key`);
+  return res.status(401).json({ error: 'Unauthorized — send the admin key in the x-admin-key header' });
+}
 
 // ─────────────────────────────────────────────
 // ADVISOR SYSTEM PROMPT
@@ -411,12 +443,88 @@ const NAME_BLACKLIST = new Set([
   'basically','essentially','specifically','particularly','primarily','mainly',
 ]);
 
-const NAME_INTRO_RE = /(?:my name is|this is|you can call me|they call me)\s+([A-Za-z][a-zA-Z'\-]{1,30}(?:\s+[A-Za-z][a-zA-Z'\-]{1,30}){0,2})/i;
+// Words people send that are never their name: replies, filler, refusals,
+// roles and "I'm ___" adjectives ("I'm sorry", "I'm based in…").
+const NOT_A_NAME = [
+  'idk','dunno','nope','nah','na','nahi','nai','skip','pass','none','nil','null','unknown','anonymous','anon',
+  'private','secret','nobody','noone','guest','user','customer','client','visitor','sir','madam','mam','maam',
+  'ji','bhai','bro','bruh','dude','buddy','boss','dear','friend','yep','yeah','yea','ya','yup','haan','han',
+  'theek','thik','accha','acha','achha','ok','okk','okay','oky','kk','k','hmm','hm','umm','um','uh','huh',
+  'lol','haha','wow','nice','perfect','awesome','alright','alrighty','noted','understood','sorry','confused',
+  'unsure','curious','based','located','living','working','glad','keen','eager','thinking','wondering',
+  'hoping','going','coming','asking','wanting','needing','reaching','writing','messaging','texting',
+  'contacting','inquiring','enquiring','back','here','there','finished','available','unavailable','around',
+  'away','out','in','on','at','to','of','by','or','so','do','be','go','it','its','a','an','i','im','you','your',
+  'yours','he','she','they','them','his','her','our','mine','name','names','know','dont','didnt','doesnt',
+  'cant','wont','tell','say','let','lets','see','think','make','take','give','send','share','check','wait',
+  'hold','try','start','continue','proceed','show','explain','talk','call','chat','book','schedule','meet',
+  'pay','cost','price','fee','fees','charge','test','testing','sounds','absolutely','definitely','exactly',
+  'correct','right','true','agreed','agree','sorted','great','thanks','thx','ty','welcome','bye','goodbye',
+  'student','entrepreneur','owner','ceo','cto','cfo','coo','freelancer','developer','engineer','doctor',
+  'lawyer','accountant','businessman','businesswoman','trader','exporter','importer','nri','citizen','resident',
+  'actually','literally','kinda','bit','little','also','still','already','again','only','same','different',
+];
+for (const w of NOT_A_NAME) NAME_BLACKLIST.add(w);
+
+// Replies that mean "I don't know / won't say" — never read a name out of these.
+const NAME_REFUSAL_RE = /\b(?:don'?t|dont|do not|dnt)\s+(?:know|want|wanna|wish|care|have|need|like)\b|\bidk\b|\bdunno\b|\bnot\s+(?:sure|telling|saying|now|important|needed|required|comfortable)\b|\b(?:rather|prefer|want|like)\s+not\b|\bno\s+(?:name|need|thanks|thank)\b|\bwhy\s+(?:do\s+)?(?:you|u)\s+(?:need|want|ask)\b|\b(?:won'?t|wont|will not|can'?t|cant|cannot)\s+(?:tell|say|share|give)\b|\bskip\b|\bnone of (?:your|ur)\b|\banonymous\b/i;
+
+// Final check every captured name must pass before it is saved.
+function isPlausibleName(candidate) {
+  if (!candidate) return false;
+  const words = String(candidate).trim().split(/\s+/);
+  if (words.length < 1 || words.length > 3) return false;
+  return words.every(w => {
+    const low = w.toLowerCase();
+    return /^[A-Za-z][A-Za-z'\-]{1,24}$/.test(w) &&
+      /[aeiouy]/i.test(w) &&          // "hmm", "pls", "thx" are not names
+      !/(.)\1\1/i.test(w) &&          // "hiii", "okkk", "nooo"
+      !NAME_BLACKLIST.has(low.replace(/'/g, '')) &&
+      !ALL_COUNTRY_WORDS.has(low);
+  });
+}
+
+// "rahul sharma" -> "Rahul Sharma"; keeps the "Rahul (Raj)" nickname form.
+function tidyName(name) {
+  return name.replace(/[A-Za-z][A-Za-z'\-]*/g, w => w.charAt(0).toUpperCase() + w.slice(1));
+}
+
+function finalName(candidate) {
+  if (!candidate) return null;
+  const m = String(candidate).trim().match(/^(.+?)(?:\s+\((.+)\))?$/);
+  if (!m || !isPlausibleName(m[1]) || (m[2] && !isPlausibleName(m[2]))) {
+    console.log(`🚫  Rejected name candidate: "${candidate}"`);
+    return null;
+  }
+  return tidyName(m[2] ? `${m[1]} (${m[2]})` : m[1]);
+}
+
+// Did the bot's last message ask for the user's name?
+function botAskedForName(history) {
+  const lastBot = [...(history || [])].reverse().find(m => m.role === 'assistant');
+  return !!lastBot && /\b(?:your name|call you|who (?:am i|i'm) (?:speaking|chatting|talking) (?:with|to)|may i know who)\b/i.test(lastBot.content || '');
+}
+
+// Public extractors: ignore "I don't know"-style replies, then validate the result.
+function extractName(msg, opts = {}) {
+  if (NAME_REFUSAL_RE.test(msg)) return null;
+  return finalName(_extractName(msg, opts));
+}
+function extractNameFirstMessage(msg) {
+  if (NAME_REFUSAL_RE.test(msg)) return null;
+  return finalName(_extractNameFirstMessage(msg));
+}
+function extractNameWithNickname(msg) {
+  if (NAME_REFUSAL_RE.test(msg)) return null;
+  return finalName(_extractNameWithNickname(msg));
+}
+
+const NAME_INTRO_RE = /\b(?:my name is|this is|you can call me|they call me)\s+([A-Za-z][a-zA-Z'\-]{1,30}(?:\s+[A-Za-z][a-zA-Z'\-]{1,30}){0,2})/i;
 const NAME_INTRO_GREETING_RE = /^(?:hi|hey|hello|hola)[!,.\s]+(?:i(?:'m| am|m)\s+)([A-Za-z][a-zA-Z'\-]{1,25})\b/i;
 const NAME_STANDALONE_RE = /^([A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20}){0,2})\s*(?:here|speaking|this side)?[.!]?\s*$/;
 const CORPORATE_SUFFIX_RE = /\b(calling|support|corp|ltd|inc|llc|pvt|telecom|bank|group|global|solutions|services|systems|technologies|tech|team|helpdesk|desk)\b/i;
 
-function extractName(msg) {
+function _extractName(msg, opts = {}) {
   const t = msg.trim();
   if (t.length > 80) return null;
   if (t.includes('?')) return null;
@@ -460,7 +568,11 @@ function extractName(msg) {
       /^[A-Za-z'\-]+$/.test(candidate)
     ) return candidate;
   }
-  const standalone = t.match(NAME_STANDALONE_RE);
+  // A bare reply like "Rahul" only counts as a name when the bot just asked for it —
+  // otherwise "Perfect", "Idk" or "Nope" got saved as names.
+  const standalone = opts.askedForName
+    ? t.match(/^([A-Za-z]{2,20}(?:\s+[A-Za-z]{2,20}){0,2}?)\s*(?:here|speaking|this side)?[.!]?\s*$/i)
+    : null;
   if (standalone) {
     const candidate = standalone[1].trim();
     const words = candidate.split(/\s+/);
@@ -479,11 +591,11 @@ function extractName(msg) {
   return null;
 }
 
-function extractNameFirstMessage(msg) {
+function _extractNameFirstMessage(msg) {
   const t = msg.trim();
   if (t.includes('?')) return null;
   if (CORPORATE_SUFFIX_RE.test(t)) return null;
-  const FIRST_MSG_RE = /(?:(?:hi|hey|hello|hola|howdy|good morning|good evening|good afternoon)[!,.\s]+)?(?:my name is|this is|i am|i'm|im|call me|you can call me)\s+([A-Za-z][a-zA-Z'\-]{1,20})/i;
+  const FIRST_MSG_RE = /(?:(?:hi|hey|hello|hola|howdy|good morning|good evening|good afternoon)[!,.\s]+)?\b(?:my name is|this is|i am|i'm|im|call me|you can call me)\s+([A-Za-z][a-zA-Z'\-]{1,20})/i;
   const m = t.match(FIRST_MSG_RE);
   if (m) {
     const candidate = m[1].trim();
@@ -497,11 +609,11 @@ function extractNameFirstMessage(msg) {
   return null;
 }
 
-function extractNameWithNickname(msg) {
+function _extractNameWithNickname(msg) {
   const t = msg.trim();
   if (t.includes('?')) return null;
   if (CORPORATE_SUFFIX_RE.test(t)) return null;
-  const FULL_NICK_RE = /(?:my name is|i am|i'm|im|this is)\s+([A-Za-z][a-zA-Z'\-]{1,25})(?:\s+\w+){0,4}?\s+(?:but\s+)?(?:call me|just call me|known as|or just|or call me)\s+([A-Za-z][a-zA-Z'\-]{1,20})/i;
+  const FULL_NICK_RE = /\b(?:my name is|i am|i'm|im|this is)\s+([A-Za-z][a-zA-Z'\-]{1,25})(?:\s+\w+){0,4}?\s+(?:but\s+)?(?:call me|just call me|known as|or just|or call me)\s+([A-Za-z][a-zA-Z'\-]{1,20})/i;
   const fullNickMatch = t.match(FULL_NICK_RE);
   if (fullNickMatch) {
     const fullName = fullNickMatch[1].trim();
@@ -1283,7 +1395,7 @@ app.post('/webhook', async (req, res) => {
         memDirty = true;
         console.log(`✅  Name+nickname locked: ${nn}`);
       } else {
-        const n = extractName(rawMsg);
+        const n = extractName(rawMsg, { askedForName: botAskedForName(session.history) });
         if (n) {
           mem.name = n;
           memDirty = true;
@@ -1299,14 +1411,9 @@ app.post('/webhook', async (req, res) => {
       if (midNickMatch) {
         const nick    = midNickMatch[1].trim();
         const nickLow = nick.toLowerCase();
-        if (
-          nick.length >= 2 &&
-          !NAME_BLACKLIST.has(nickLow) &&
-          !ALL_COUNTRY_WORDS.has(nickLow) &&
-          /^[A-Za-z'\-]+$/.test(nick)
-        ) {
+        if (isPlausibleName(nick) && !NAME_REFUSAL_RE.test(rawMsg)) {
           const oldName = mem.name;
-          mem.name  = `${mem.name} (${nick})`;
+          mem.name  = `${mem.name} (${tidyName(nick)})`;
           memDirty  = true;
           console.log(`✅  Nickname appended: "${oldName}" → "${mem.name}"`);
         }
@@ -1511,25 +1618,8 @@ app.post('/webhook', async (req, res) => {
     session.history.push({ role: 'user', content: truncateMsg(rawMsg) });
     session.history.push({ role: 'assistant', content: truncateMsg(reply) });
 
-    // FIX #41: Real-time name rescue from Claude's reply greeting
-    if (!mem.name && reply) {
-      const REPLY_NAME_RE = /^(?:Hi|Hey|Hello|Sure|Great|Of course|Absolutely|Thanks|Thank you)[,!\s]+([A-Z][a-z]{2,20})\b/;
-      const replyNameMatch = reply.match(REPLY_NAME_RE);
-      if (replyNameMatch) {
-        const candidate = replyNameMatch[1].trim();
-        const candLow = candidate.toLowerCase();
-        if (
-          candidate.length >= 2 &&
-          !NAME_BLACKLIST.has(candLow) &&
-          !ALL_COUNTRY_WORDS.has(candLow) &&
-          /^[A-Za-z'\-]+$/.test(candidate)
-        ) {
-          mem.name = candidate;
-          console.log(`✅  Name rescued from Claude reply greeting: "${candidate}"`);
-          await saveMemory(mem);
-        }
-      }
-    }
+    // Names are no longer guessed from the bot's own reply ("Sure! Let's…" saved "Let").
+    // They come only from what the user typed.
 
     const newMenu = parseMenuFromReply(reply);
     if (newMenu) {
@@ -1571,32 +1661,7 @@ ${session.history.slice(-10).map(m => (m.role === 'user' ? 'User' : 'Advisor') +
           mem.conversationSummary = summary;
           console.log(`📝  Summary updated: ${summary.substring(0, 80)}...`);
 
-          // FIX #40 (enhanced): Multi-pattern name extraction from summary — UNCHANGED
-          if (!mem.name) {
-            const SUMMARY_NAME_PATTERNS = [
-              /^([A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20})?)\s+(?:is|has|wants|would|expressed|mentioned|asked|seems|appears|was|will)\b/,
-              /\bthe (?:user|client|customer|caller|person|individual)[,\s]+([A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20})?)[,\s]/i,
-              /\b(?:named?|called)\s+([A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20})?)\b/,
-              /\b([A-Z][a-z]{2,20})\s+is\s+(?:exploring|looking|interested|asking|expanding|planning|considering|inquiring|focused)/,
-            ];
-            for (const re of SUMMARY_NAME_PATTERNS) {
-              const summaryNameMatch = summary.match(re);
-              if (summaryNameMatch) {
-                const candidate = summaryNameMatch[1].trim();
-                const candLow = candidate.toLowerCase();
-                if (
-                  candidate.length >= 2 &&
-                  !NAME_BLACKLIST.has(candLow) &&
-                  !ALL_COUNTRY_WORDS.has(candLow) &&
-                  /^[A-Za-z'\-]+(\s[A-Za-z'\-]+)?$/.test(candidate)
-                ) {
-                  mem.name = candidate;
-                  console.log(`✅  Name extracted from summary (pattern: ${re.source.substring(0, 40)}): "${candidate}"`);
-                  break;
-                }
-              }
-            }
-          }
+          // Names are no longer scraped from the AI summary (it saved phrases like "is exploring").
 
           // FIX #46: Extract targetCountry from summary if still missing
           if (!mem.targetCountry && summary) {
@@ -1671,7 +1736,7 @@ app.get('/health', (req, res) => res.json({
 
 app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 
-app.get('/mongo-check', async (req, res) => {
+app.get('/mongo-check', requireAdmin, async (req, res) => {
   if (!MONGODB_URI) return res.json({ status: 'error', reason: 'MONGODB_URI not set' });
   try {
     const ok = await ensureMongo();
@@ -1692,7 +1757,7 @@ app.get('/mongo-check', async (req, res) => {
   }
 });
 
-app.post('/memory/:phone', async (req, res) => {
+app.post('/memory/:phone', requireAdmin, async (req, res) => {
   const phone = req.params.phone.replace(/D/g, '');
   const updates = req.body || {};
   const allowed = ['name','targetCountry','currentCountry','serviceNeeded','email'];
@@ -1707,7 +1772,7 @@ app.post('/memory/:phone', async (req, res) => {
   res.json({ success: true, updated: filtered, memory: mem });
 });
 
-app.post('/reset-all', async (req, res) => {
+app.post('/reset-all', requireAdmin, async (req, res) => {
   const secret = req.query.secret;
   if (secret !== 'comply2024') return res.status(403).json({ error: 'Forbidden — add ?secret=comply2024' });
   ['session','state','memory'].forEach(s => _cache[s].clear());
@@ -1724,7 +1789,7 @@ app.post('/reset-all', async (req, res) => {
   }
 });
 
-app.post('/reset/:phone', async (req, res) => {
+app.post('/reset/:phone', requireAdmin, async (req, res) => {
   const phone = req.params.phone.replace(/\D/g, '');
   ['session','state','memory'].forEach(s => _cache[s].delete(phone));
   await Promise.all([
@@ -1736,7 +1801,7 @@ app.post('/reset/:phone', async (req, res) => {
   res.json({ success: true });
 });
 
-app.post('/release-human/:phone', async (req, res) => {
+app.post('/release-human/:phone', requireAdmin, async (req, res) => {
   const phone = req.params.phone.replace(/\D/g, '');
   const state = await getState(phone);
   state.humanMode    = false;
@@ -1747,7 +1812,7 @@ app.post('/release-human/:phone', async (req, res) => {
   res.json({ success: true, message: `Bot resumed for ${phone}` });
 });
 
-app.get('/debug/:phone', async (req, res) => {
+app.get('/debug/:phone', requireAdmin, async (req, res) => {
   const phone = req.params.phone.replace(/\D/g, '');
   const [session, state, mem] = await Promise.all([getSession(phone), getState(phone), getMemory(phone)]);
   res.json({
@@ -1758,7 +1823,7 @@ app.get('/debug/:phone', async (req, res) => {
   });
 });
 
-app.get('/wa-leads', async function(req, res) {
+app.get('/wa-leads', requireAdmin, async function(req, res) {
   var ready = await ensureMongo();
   if (!ready || !memoryCol) {
     console.warn('⚠️ /wa-leads: MongoDB not available');
