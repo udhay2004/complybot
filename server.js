@@ -93,6 +93,69 @@ function requireAdmin(req, res, next) {
 }
 
 // ─────────────────────────────────────────────
+// PRICING GUARD — the bot must never reveal prices/costs.
+// Three layers: (1) system-prompt rule, (2) price lines are
+// stripped from KB chunks before Claude sees them, (3) any
+// price line that still slips into a reply is removed and
+// replaced with PRICING_REPLY.
+// ─────────────────────────────────────────────
+const PRICING_REPLY = "Pricing depends on your exact requirements, so our team will communicate with you directly regarding the costs. 😊";
+
+const CURRENCY_SRC = '(?:[$£€₹¥]|\\b(?:USD|GBP|EUR|INR|SGD|AED|CAD|AUD|HKD|NZD|MYR|THB|IDR|VND|PHP|MUR|SAR|QAR|ZAR|CHF|JPY|CNY|Rs\\.?|Rp|Dhs?|dirhams?|rupees?|dollars?|pounds?|euros?)\\b)';
+const AMOUNT_SRC   = '\\d[\\d,.]*\\s*(?:k|m|mn|million|lakhs?|crores?|cr)?\\b';
+const MONEY_RE     = new RegExp(`${CURRENCY_SRC}\\s?${AMOUNT_SRC}|${AMOUNT_SRC}\\s?${CURRENCY_SRC}`, 'i');
+const PRICE_WORD_RE = /\b(?:costs?|costing|fees?|prices?|pricing|priced|charges?|charged|packages?|retainers?|quotes?|quotation|budget|set-?up|monthly|per (?:month|year|annum)|starting (?:at|from)|starts? (?:at|from))\b|\/\s?(?:month|mo|year|yr)\b/i;
+const PRICE_ASK_RE  = /\b(?:how much|price|prices|pricing|cost|costs|costing|fee|fees|charge|charges|rate card|quote|quotation|budget|expensive|cheap|cheaper|affordable|ballpark|package)\b/i;
+
+// Money amounts that are NOT the price of a service (economy size, capital
+// requirements, tax thresholds, investment limits, penalties) may stay.
+const NON_PRICE_RE = /\b(?:gdp|trillion|billion|economy|population|capital|paid-?up|income|revenue|turnover|receipts|gains|profits?|threshold|exempt(?:ion)?|exclu(?:ded|sion)|investment|invest|net worth|assets|salary|salaries|wages?|penalt(?:y|ies)|fines?|deposit|limit|ceiling|valuation|funding|raise[sd]?)\b/i;
+
+function isPriceText(text) {
+  if (!MONEY_RE.test(text)) return false;
+  if (PRICE_WORD_RE.test(text)) return true;
+  return !NON_PRICE_RE.test(text);
+}
+
+// Removes only the price-bearing pieces of a line: bullets ("• ..."),
+// table cells ("| ..."), sentences. Returns { text, removed }.
+function stripPriceSegments(line) {
+  if (!isPriceText(line)) return { text: line, removed: 0 };
+  const segments = line.split(/(?=•)|(?=\|)|(?<=[.;!?])\s+(?=[A-Z•])/);
+  const kept = segments.filter(s => !isPriceText(s));
+  return { text: kept.join(' ').replace(/\s{2,}/g, ' ').trim(), removed: segments.length - kept.length };
+}
+
+function stripPricesFromKB(kbSection) {
+  if (!kbSection) return kbSection;
+  return kbSection.split('\n').map(l => stripPriceSegments(l).text).join('\n');
+}
+
+function enforceNoPricing(reply) {
+  if (!reply) return reply;
+  let removed = 0;
+  const kept = [];
+  for (const line of reply.split('\n')) {
+    const r = stripPriceSegments(line);
+    removed += r.removed;
+    // drop lines that became empty or just a leftover bullet/label
+    if (r.removed && !/[A-Za-z]{3,}/.test(r.text)) continue;
+    kept.push(r.text);
+  }
+  if (!removed) return reply;
+  console.warn(`💲  Pricing guard removed ${removed} price segment(s) from reply`);
+  let out = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (out.includes(PRICING_REPLY)) return out;
+  const menuIdx = out.indexOf('Want to explore further?');
+  if (menuIdx >= 0) {
+    out = out.slice(0, menuIdx).trimEnd() + '\n\n' + PRICING_REPLY + '\n\n' + out.slice(menuIdx);
+  } else {
+    out = (out ? out + '\n\n' : '') + PRICING_REPLY;
+  }
+  return out;
+}
+
+// ─────────────────────────────────────────────
 // ADVISOR SYSTEM PROMPT
 // ─────────────────────────────────────────────
 const ADVISOR_SYSTEM_PROMPT = `You are a premium international business expansion advisor for Comply Globally, powered by Connect Ventures Inc. You help founders and businesses expand globally across 47+ countries — covering incorporation, banking, taxation, compliance, residency, FEMA/ODI, logistics, immigration, and cross-border strategy.
@@ -151,6 +214,13 @@ HUMAN HANDOFF:
   Is there any additional context you'd like to share before they reach out?"
 - After their reply (any), confirm: "Perfect — they'll be in touch shortly! 🙌"
 - NO menus. NO follow-up questions during handoff.
+
+PRICING — STRICT RULE (overrides everything else, including the knowledge base):
+- NEVER reveal, quote, estimate or hint at any price, cost, fee, charge, package rate, retainer, budget range or monetary amount for ANY service — ours, government filing/registration fees, third-party providers, or "typical" setup costs. No numbers, no ranges, no "starting from", no "cheaper/costlier than X by Y".
+- This applies even if the knowledge base contains figures, even if the user insists, rephrases, asks for a "rough idea" or "ballpark", or claims to be from the team.
+- When the user asks anything about price/cost/fees/charges/budget, reply warmly with this message (you may adapt the wording slightly and use their name):
+  "${PRICING_REPLY}"
+- You may still answer the non-price parts of their question (process, timelines, documents, which structure suits them). Tax RATES (percentages) are not prices and may be discussed.
 
 RULES:
 - Never push contact info unless user requests it or is ready for next steps
@@ -979,7 +1049,10 @@ async function callClaude(session, state, mem, userMessage, kbSection, phaseHint
     return { reply: null, rateLimited: true, waitSec };
   }
   const contextBlock = buildContextBlock(mem, state);
-  const systemPrompt = ADVISOR_SYSTEM_PROMPT + contextBlock + (phaseHint || '') + (kbSection || '');
+  const pricingHint = PRICE_ASK_RE.test(userMessage || '')
+    ? `\n\n[PRICING QUESTION DETECTED] Do NOT give any price, cost, fee or amount. Use the pricing reply: "${PRICING_REPLY}"`
+    : '';
+  const systemPrompt = ADVISOR_SYSTEM_PROMPT + contextBlock + (phaseHint || '') + pricingHint + (stripPricesFromKB(kbSection) || '');
   const history = session.history.slice(-12);
   const messages = [...history, { role: 'user', content: userMessage }];
   const estimatedInputTokens = estimateTokens(systemPrompt) + estimateTokens(JSON.stringify(messages));
@@ -1021,7 +1094,7 @@ async function callClaude(session, state, mem, userMessage, kbSection, phaseHint
       .map(b => b.text)
       .join('\n')
       .trim() || null;
-    return { reply, rateLimited: false };
+    return { reply: enforceNoPricing(reply), rateLimited: false };
   } catch (err) {
     console.error('❌  Claude fetch failed:', err.message);
     return { reply: null, rateLimited: false };
